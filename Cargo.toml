@@ -1,0 +1,60 @@
+[package]
+name = "tunnelsplit"
+version = "0.0.1"
+edition = "2021"
+autobins = false
+description = "Split-tunnel WireGuard client for Windows with per-site routing rules"
+license = "MIT"
+
+[lib]
+name = "tunnelsplit"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tunnelsplit-cli"
+path = "src/main.rs"
+
+[[bin]]
+name = "TunnelSplit"
+path = "src/bin/gui.rs"
+
+[features]
+# Только для разработки на Linux/macOS: позволяет запустить окно с «демо-туннелем»
+# и прогнать тесты. Для обычной Windows-сборки не нужен.
+linux-preview = ["eframe/x11"]
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+clap = { version = "4", features = ["derive", "env"] }
+ctrlc = "3"
+dirs = "5"
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
+ipnet = { version = "2", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+
+# Сам туннель работает только в Windows
+[target.'cfg(windows)'.dependencies]
+boringtun = "0.7"
+wintun-bindings = "0.7"
+# значок в трее и системный диалог выбора файла
+tray-icon = { version = "0.21", default-features = false }
+rfd = "0.15"
+# single-instance (мьютекс + событие) и показ окна уже запущенного экземпляра
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
