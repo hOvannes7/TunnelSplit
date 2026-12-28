@@ -10,12 +10,7 @@
 ![license](https://img.shields.io/badge/license-MIT-green)
 
 <p>
-  <img src="docs/screenshots/connect.jpg" width="440" alt="Экран «Подключение»">
-  &nbsp;&nbsp;
-  <img src="docs/screenshots/sites.jpg" width="440" alt="Экран «Сайты»">
-</p>
-<p>
-  <img src="docs/screenshots/settings.jpg" width="440" alt="Панель «Настройки»">
+  <img src="docs/screenshots/connect.jpg" width="640" alt="Экран «Подключение»">
 </p>
 
 </div>
