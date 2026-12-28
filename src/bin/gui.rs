@@ -1,7 +1,10 @@
-//! TunnelSplit — окно управления. Три вкладки: «Подключение», «Журнал», «Сайты».
+//! TunnelSplit — окно управления. Два экрана: «Подключение» и «Сайты»;
+//! «Журнал» и «Настройки» — выдвижные панели справа.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[path = "gui/demo.rs"]
+mod demo;
 #[path = "gui/engine.rs"]
 mod engine;
 #[path = "gui/pages.rs"]
@@ -20,32 +23,48 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Margin};
+use eframe::egui::{
+    self, pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Order, Rect,
+    Sense, Stroke, Ui, UiBuilder,
+};
 use tunnelsplit::app::{self, AppPaths};
 use tunnelsplit::icon::{icon_rgba, ICON_SIZE};
 use tunnelsplit::planner::{self, Plan};
 use tunnelsplit::profile::Profile;
+use tunnelsplit::profiles::ProfilesFile;
 use tunnelsplit::resolver::Resolver;
 use tunnelsplit::routes;
 use tunnelsplit::rules::{RulesFile, Settings, SplitMode};
 use tunnelsplit::tunnel::{self, Level};
 
 use engine::{Conn, Engine};
+use theme::Icon;
 use tray::{Tray, TrayCmd};
 
-/// Размер окна (логические пиксели) и радиус скругления углов.
-const WIN_W: f32 = 440.0;
+/// Размер окна (логические пиксели, 16:9) и параметры каркаса.
+const WIN_W: f32 = 1280.0;
 const WIN_H: f32 = 720.0;
-const TITLE_H: f32 = 40.0;
+pub const SIDEBAR_W: f32 = 228.0;
+pub const TOP_H: f32 = 52.0;
+const SHEET_W: f32 = 420.0;
+const LOG_SHEET_W: f32 = 540.0;
+const SHEET_BG: Color32 = Color32::from_rgb(0x17, 0x1B, 0x1F);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Page {
     Connect,
-    Log,
     Sites,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Sheet {
+    None,
+    Settings,
+    Log,
+}
+
 /// Что показываем о профиле (ключи в памяти окна не держим).
+#[derive(Clone)]
 pub struct ProfileInfo {
     pub endpoint: String,
     pub address: String,
@@ -53,26 +72,37 @@ pub struct ProfileInfo {
 
 pub struct App {
     paths: AppPaths,
-    engine: Engine,
-    admin: bool,
-    profile: Option<ProfileInfo>,
-    rules: RulesFile,
-    settings: Settings,
-    page: Page,
+    pub engine: Engine,
+    pub admin: bool,
+    pub profile: Option<ProfileInfo>,
+    pub rules: RulesFile,
+    pub settings: Settings,
+    pub page: Page,
+    pub sheet: Sheet,
+    sheet_serial: u64,
+    pub settings_open_dns: bool,
+    pub onboarding_path_open: bool,
 
     /// Последний посчитанный план (для подписей «N IP» у сайтов).
-    plan: Option<Plan>,
+    pub plan: Option<Plan>,
     plan_rx: Option<Receiver<Result<Plan, String>>>,
     plan_dirty: bool,
 
-    vpn_input: String,
-    direct_input: String,
-    vpn_err: Option<String>,
-    direct_err: Option<String>,
+    pub vpn_input: String,
+    pub direct_input: String,
+    pub vpn_err: Option<String>,
+    pub direct_err: Option<String>,
 
-    conf_path: String,
-    import_err: Option<String>,
-    conf_candidates: Vec<PathBuf>,
+    pub conf_path: String,
+    pub import_err: Option<String>,
+    pub conf_candidates: Vec<PathBuf>,
+
+    /// История загруженных конфигов (в демо-режиме — только имена).
+    pub profiles: ProfilesFile,
+    /// Название выбранного конфига (для шапки «Профиль WireGuard»).
+    pub profile_name: Option<String>,
+    /// Раскрыт ли выпадающий список профилей в настройках.
+    pub profile_menu_open: bool,
 
     pick_rx: Option<Receiver<Option<PathBuf>>>,
 
@@ -82,7 +112,7 @@ pub struct App {
     /// Идёт штатный выход (меню трея «Выход»).
     quitting: bool,
     /// Окно скрыто в трей.
-    hidden: bool,
+    pub hidden: bool,
     /// Запущены с `--tray`: показать окно только по запросу.
     start_hidden: bool,
     /// Радиус скругления углов (0 — прозрачное окно отключено).
@@ -91,8 +121,15 @@ pub struct App {
 
     closing: bool,
     auto_connect_pending: bool,
-    toast: Option<(String, Instant)>,
-    started: Instant,
+    pub toast: Option<(String, Instant)>,
+    pub started: Instant,
+
+    /// Демо-режим (`TUNNELSPLIT_DEMO=…`): интерфейс без реального туннеля.
+    pub demo: Option<demo::DemoState>,
+    /// Скрытая съёмка кадра (`TUNNELSPLIT_SHOT=<префикс>`): сохранить .rgba и выйти.
+    shot: Option<String>,
+    shot_frames: u32,
+    shot_fired: bool,
 }
 
 impl App {
@@ -104,8 +141,6 @@ impl App {
         corner: u8,
     ) -> Self {
         theme::install(ctx);
-        // Колёсико: в egui по умолчанию 40 pt на щелчок — слишком медленно.
-        ctx.options_mut(|o| o.input_options.line_scroll_speed = 100.0);
         let engine = Engine::new(paths.clone(), ctx.clone());
 
         let rules = match RulesFile::load(&paths.rules()) {
@@ -127,6 +162,14 @@ impl App {
         });
         settings.mode.get_or_insert(SplitMode::AllExcept);
 
+        let profiles = match ProfilesFile::load(&paths.profiles_index()) {
+            Ok(p) => p,
+            Err(e) => {
+                engine.log(Level::Warn, format!("profiles.toml не читается: {e:#}"));
+                ProfilesFile::default()
+            }
+        };
+
         let mut app = Self {
             paths,
             engine,
@@ -135,6 +178,10 @@ impl App {
             rules,
             settings,
             page: Page::Connect,
+            sheet: Sheet::None,
+            sheet_serial: 0,
+            settings_open_dns: false,
+            onboarding_path_open: false,
             plan: None,
             plan_rx: None,
             plan_dirty: false,
@@ -145,6 +192,9 @@ impl App {
             conf_path: String::new(),
             import_err: None,
             conf_candidates: Vec::new(),
+            profiles,
+            profile_name: None,
+            profile_menu_open: false,
             pick_rx: None,
             tray: None,
             tray_queue: Arc::new(Mutex::new(Vec::new())),
@@ -157,21 +207,83 @@ impl App {
             auto_connect_pending: true,
             toast: None,
             started: Instant::now(),
+            demo: None,
+            shot: std::env::var("TUNNELSPLIT_SHOT").ok(),
+            shot_frames: 0,
+            shot_fired: false,
         };
-        app.setup_tray(ctx);
-        app.sync_autostart();
+        let demo_mode = demo::requested();
+        if demo_mode.is_some() {
+            app.tray = None;
+        } else {
+            app.setup_tray(ctx);
+            app.sync_autostart();
+        }
         app.reload_profile();
         if app.profile.is_none() {
             app.conf_candidates = find_conf_candidates();
         }
-        app.engine.log(Level::Info, "TunnelSplit запущен.");
-        if !admin {
-            app.engine.log(
-                Level::Warn,
-                "Нет прав администратора — подключиться нельзя, пока не перезапустить приложение от администратора.",
-            );
+        if let Some(mode) = demo_mode {
+            demo::init(&mut app, &mode);
+            app.auto_connect_pending = false;
+        } else {
+            // Имя конфига для шапки «Профиль WireGuard»: запись из истории либо сам файл.
+            if app.profile.is_some() {
+                app.profile_name = match app.profiles.active_index() {
+                    Some(i) => Some(app.profiles.profiles[i].name.clone()),
+                    None => Some("profile.conf".into()),
+                };
+            }
+            app.engine.log(Level::Info, "TunnelSplit запущен.");
+            if !admin {
+                app.engine.log(
+                    Level::Warn,
+                    "Нет прав администратора — подключиться нельзя, пока не перезапустить приложение от администратора.",
+                );
+            }
         }
         app
+    }
+
+    // ───────── состояние соединения (демо или настоящий движок) ─────────
+
+    pub fn conn(&self) -> Conn {
+        match &self.demo {
+            Some(d) => d.conn,
+            None => self.engine.conn(),
+        }
+    }
+
+    pub fn busy(&self) -> bool {
+        self.conn() != Conn::Disconnected
+    }
+
+    pub fn uptime(&self) -> Option<Duration> {
+        match &self.demo {
+            Some(d) => d.connected_at.map(|t| t.elapsed()),
+            None => self.engine.uptime(),
+        }
+    }
+
+    pub fn connecting_for(&self) -> Option<Duration> {
+        match &self.demo {
+            Some(d) => (d.conn == Conn::Connecting).then(|| d.phase_since.elapsed()),
+            None => self.engine.connecting_for(),
+        }
+    }
+
+    pub fn last_error(&self) -> Option<String> {
+        match &self.demo {
+            Some(d) => d.error.clone(),
+            None => self.engine.last_error(),
+        }
+    }
+
+    pub fn clear_error(&mut self) {
+        match &mut self.demo {
+            Some(d) => d.error = None,
+            None => self.engine.clear_error(),
+        }
     }
 
     // ───────── трей, окно, автозапуск ─────────
@@ -196,7 +308,7 @@ impl App {
 
     /// Приводит автозапуск в системе к настройке (и чинит путь, если exe перенесли).
     fn sync_autostart(&mut self) {
-        if !cfg!(windows) {
+        if !cfg!(windows) || self.demo.is_some() {
             return;
         }
         let Ok(exe) = std::env::current_exe() else { return };
@@ -214,8 +326,13 @@ impl App {
         }
     }
 
-    /// Вызывается из чекбокса «Запускать при входе в Windows».
+    /// Вызывается из переключателя «Запускать при входе в Windows».
     pub(crate) fn apply_autostart(&mut self, on: bool) {
+        if self.demo.is_some() {
+            self.settings.autostart = on;
+            self.toast(if on { "Автозапуск включён" } else { "Автозапуск выключен" });
+            return;
+        }
         let result = std::env::current_exe()
             .map_err(anyhow::Error::from)
             .and_then(|exe| tunnelsplit::autostart::set_enabled(&exe, on));
@@ -261,7 +378,7 @@ impl App {
             match cmd {
                 TrayCmd::Show => self.show_window(ctx),
                 TrayCmd::Toggle => {
-                    if self.engine.busy() {
+                    if self.busy() {
                         self.disconnect();
                     } else {
                         self.connect();
@@ -269,12 +386,21 @@ impl App {
                 }
                 TrayCmd::Quit => {
                     self.quitting = true;
-                    if self.engine.busy() {
-                        self.engine.stop();
+                    if self.busy() {
+                        self.disconnect();
                     }
                 }
             }
         }
+    }
+
+    pub fn open_sheet(&mut self, sheet: Sheet) {
+        if self.sheet == sheet {
+            return;
+        }
+        self.sheet = sheet;
+        self.profile_menu_open = false;
+        self.sheet_serial = self.sheet_serial.wrapping_add(1);
     }
 
     fn pick_conf(&mut self, ctx: &egui::Context) {
@@ -325,16 +451,25 @@ impl App {
         }
     }
 
-    fn import_profile(&mut self, path: &Path) {
-        match app::install_profile(&self.paths, path) {
-            Ok(_) => {
+    pub fn import_profile(&mut self, path: &Path) {
+        if self.demo.is_some() {
+            demo::import_profile(self, path);
+            return;
+        }
+        match app::install_profile_named(&self.paths, path) {
+            Ok((_, name)) => {
                 self.import_err = None;
-                self.conf_path.clear();
+                // Показываем в поле путь выбранного файла, а не очищаем его.
+                self.conf_path = path.display().to_string();
+                self.profile_name = Some(name);
+                if let Ok(p) = ProfilesFile::load(&self.paths.profiles_index()) {
+                    self.profiles = p;
+                }
                 self.engine
                     .log(Level::Info, format!("Профиль загружен: {}", path.display()));
                 self.reload_profile();
                 self.toast("Профиль загружен");
-                if self.engine.busy() {
+                if self.busy() {
                     self.engine.log(
                         Level::Warn,
                         "Новый профиль заработает после переподключения.",
@@ -345,7 +480,36 @@ impl App {
         }
     }
 
-    fn import_from_input(&mut self) {
+    /// Выбор сохранённого профиля из выпадающего списка в настройках.
+    pub fn activate_profile(&mut self, index: usize) {
+        self.profile_menu_open = false;
+        let Some(entry) = self.profiles.profiles.get(index).cloned() else {
+            return;
+        };
+        if self
+            .profile_name
+            .as_deref()
+            .map(|n| n.eq_ignore_ascii_case(&entry.name))
+            .unwrap_or(false)
+        {
+            return;
+        }
+        if self.demo.is_some() {
+            demo::activate_profile(self, index);
+            return;
+        }
+        let stored = self.paths.profiles_dir().join(&entry.file);
+        if !stored.is_file() {
+            self.import_err = Some(format!(
+                "Файл профиля «{}» не найден — выберите .conf заново",
+                entry.name
+            ));
+            return;
+        }
+        self.import_profile(&stored);
+    }
+
+    pub fn import_from_input(&mut self) {
         let raw = self.conf_path.trim().trim_matches('"').trim().to_string();
         if raw.is_empty() {
             self.import_err = Some("Укажите путь к файлу .conf".into());
@@ -356,35 +520,43 @@ impl App {
 
     // ───────── списки и настройки ─────────
 
-    fn save_rules(&mut self) {
-        if let Err(e) = self.rules.save(&self.paths.rules()) {
+    pub fn save_rules(&mut self) {
+        if self.demo.is_none() {
+            if let Err(e) = self.rules.save(&self.paths.rules()) {
+                self.engine
+                    .log(Level::Error, format!("не удалось сохранить правила: {e:#}"));
+                self.toast("Не удалось сохранить список");
+            }
             self.engine
-                .log(Level::Error, format!("не удалось сохранить правила: {e:#}"));
-            self.toast("Не удалось сохранить список");
+                .update_live(self.rules.clone(), self.settings.mode);
         }
-        self.engine
-            .update_live(self.rules.clone(), self.settings.mode);
         self.request_plan();
     }
 
-    fn save_settings(&mut self) {
-        if let Err(e) = self.settings.save(&self.paths.settings()) {
+    pub fn save_settings(&mut self) {
+        if self.demo.is_none() {
+            if let Err(e) = self.settings.save(&self.paths.settings()) {
+                self.engine
+                    .log(Level::Error, format!("не удалось сохранить настройки: {e:#}"));
+            }
             self.engine
-                .log(Level::Error, format!("не удалось сохранить настройки: {e:#}"));
+                .update_live(self.rules.clone(), self.settings.mode);
         }
-        self.engine
-            .update_live(self.rules.clone(), self.settings.mode);
         self.request_plan();
     }
 
-    fn toast(&mut self, text: impl Into<String>) {
+    pub fn toast(&mut self, text: impl Into<String>) {
         self.toast = Some((text.into(), Instant::now()));
     }
 
     // ───────── план (в фоне, чтобы DNS не вешал окно) ─────────
 
-    fn request_plan(&mut self) {
-        if self.profile.is_none() {
+    pub fn request_plan(&mut self) {
+        if self.profile.is_none() && self.demo.is_none() {
+            return;
+        }
+        if self.demo.is_some() {
+            demo::sync_plan(self);
             return;
         }
         if self.plan_rx.is_some() {
@@ -400,7 +572,8 @@ impl App {
             let result = (|| -> anyhow::Result<Plan> {
                 let profile = Profile::load(&paths.profile())?;
                 let mut resolver = Resolver::new(paths.cache());
-                let plan = planner::build_plan(&profile, &rules, &mut resolver, false, mode)?;
+                let stop = std::sync::atomic::AtomicBool::new(false);
+                let plan = planner::build_plan_cached(&profile, &rules, &mut resolver, mode, &stop, &|_| {})?;
                 let _ = resolver.save();
                 Ok(plan)
             })();
@@ -430,7 +603,7 @@ impl App {
 
     // ───────── подключение ─────────
 
-    fn connect(&mut self) {
+    pub fn connect(&mut self) {
         if self.profile.is_none() {
             self.page = Page::Connect;
             return;
@@ -438,10 +611,18 @@ impl App {
         if !self.admin {
             return;
         }
+        if self.demo.is_some() {
+            demo::connect(self);
+            return;
+        }
         self.engine.start(self.rules.clone(), &self.settings);
     }
 
-    fn disconnect(&mut self) {
+    pub fn disconnect(&mut self) {
+        if self.demo.is_some() {
+            demo::disconnect(self);
+            return;
+        }
         self.engine.stop();
     }
 
@@ -465,52 +646,59 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        // winit оставляет сверху 1px неклиентной полосы (под тень окна), и Windows 10 красит
-        // её цветом акцента у активного окна; срезаем полосу регионом (повторно — при смене размера).
         winshell::cut_top_strip();
         let window_rect = ui.max_rect();
         self.poll_plan(&ctx);
         self.poll_pick(&ctx);
         self.handle_tray_commands(&ctx);
+        demo::tick(self, &ctx);
 
-        // На маленьких экранах (или при большом масштабе) фиксированные 720 не влезут.
+        // На маленьких экранах (или при большом масштабе) окно 1280×720 не влезет — уменьшаем, сохраняя 16:9.
         if !self.sized {
             if let Some(m) = ctx.input(|i| i.viewport().monitor_size) {
                 self.sized = true;
                 let h = (m.y - 56.0).clamp(560.0, WIN_H);
                 if h < WIN_H {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(WIN_W, h)));
+                    let w = (h * 16.0 / 9.0).round();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(w, h)));
                 }
             }
         }
 
         if self.auto_connect_pending {
             self.auto_connect_pending = false;
-            if self.settings.auto_connect && self.admin && self.profile.is_some() {
-                self.connect();
+            // Смотрим на сам файл профиля: Profile::load резолвит домен endpoint'а через DNS
+            // и может не сработать на старте, хотя профиль на месте. Движок сам повторит попытки.
+            if self.demo.is_none()
+                && self.settings.auto_connect
+                && self.admin
+                && self.paths.profile().is_file()
+            {
+                self.engine.start(self.rules.clone(), &self.settings);
             }
         }
 
-        // Закрытие окна (Alt+F4, панель задач): со значком в трее — просто прячем окно,
-        // туннель продолжает работать; штатный выход — только через «Выход» в меню трея.
+        // Закрытие окна: со значком в трее — прячем окно, туннель живёт; без трея — выходим.
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
             if self.tray.is_some() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.hide_to_tray(&ctx);
-            } else if self.engine.busy() && !self.closing {
-                // без трея: сначала корректно отключаемся (возвращаем службу WireGuard)
+            } else if self.busy() && !self.closing {
                 self.closing = true;
-                self.engine.stop();
+                self.disconnect();
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             }
         }
-        if (self.closing || self.quitting) && !self.engine.busy() {
+        if (self.closing || self.quitting) && !self.busy() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
+        let tray_conn = self.conn();
         if let Some(tray) = &mut self.tray {
-            let conn = self.engine.conn();
-            tray.sync(conn == Conn::Connected, conn != Conn::Disconnected);
+            tray.sync(
+                tray_conn == Conn::Connected,
+                tray_conn != Conn::Disconnected,
+            );
         }
 
         // Перетащили .conf в окно
@@ -525,169 +713,499 @@ impl eframe::App for App {
             self.import_profile(&path);
         }
 
+        // Esc: если раскрыт список профилей, его закроет сам список (ниже), шторку не трогаем.
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            && self.sheet != Sheet::None
+            && !self.profile_menu_open
+        {
+            self.sheet = Sheet::None;
+        }
+
         let r = self.corner;
 
-        // Своя шапка: заголовок, «свернуть», «закрыть»; тянется за любое место шапки
-        egui::Panel::top("titlebar")
-            .exact_size(TITLE_H)
+        egui::Panel::left("sidebar")
+            .exact_size(SIDEBAR_W)
             .frame(
-                egui::Frame::new()
-                    .fill(theme::SURFACE)
-                    .corner_radius(egui::CornerRadius { nw: r, ne: r, sw: 0, se: 0 }),
+                Frame::new()
+                    .fill(theme::SIDEBAR)
+                    .corner_radius(CornerRadius { nw: r, sw: r, ne: 0, se: 0 }),
             )
             .show_separator_line(false)
-            .show(ui, |ui| self.title_bar(ui, &ctx));
-
-        // Нижняя панель с вкладками
-        egui::Panel::bottom("tabs")
-            .exact_size(64.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(theme::SURFACE)
-                    .corner_radius(egui::CornerRadius { nw: 0, ne: 0, sw: r, se: r }),
-            )
-            .show_separator_line(false)
-            .show(ui, |ui| {
-                let tabs = [
-                    (theme::Icon::Power, "Подключение"),
-                    (theme::Icon::Log, "Журнал"),
-                    (theme::Icon::Globe, "Сайты"),
-                ];
-                let selected = match self.page {
-                    Page::Connect => 0,
-                    Page::Log => 1,
-                    Page::Sites => 2,
-                };
-                if let Some(i) = theme::tab_bar(ui, &tabs, selected) {
-                    self.page = [Page::Connect, Page::Log, Page::Sites][i];
-                }
-            });
+            .show(ui, |ui| self.sidebar_ui(ui, &ctx));
 
         egui::CentralPanel::default()
             .frame(
-                egui::Frame::new()
+                Frame::new()
                     .fill(theme::BG)
-                    .inner_margin(Margin::symmetric(20, 16)),
+                    .corner_radius(CornerRadius { nw: 0, ne: r, sw: 0, se: r }),
             )
-            .show(ui, |ui| match self.page {
-                Page::Connect => self.page_connect(ui),
-                Page::Log => self.page_log(ui),
-                Page::Sites => self.page_sites(ui),
-            });
+            .show(ui, |ui| self.main_ui(ui, &ctx));
 
-        // Тонкая обводка по скруглённому контуру окна
-        ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, ui.scope_id().with("win_border")))
-            .rect_stroke(
-                window_rect,
-                egui::CornerRadius::same(r),
-                egui::Stroke::new(1.0, theme::BORDER),
-                egui::StrokeKind::Inside,
+        // Тонкие линии каркаса: граница сайдбара и обводка окна.
+        let sep_x = window_rect.left() + SIDEBAR_W;
+        ctx.layer_painter(egui::LayerId::new(Order::Foreground, Id::unique("frame_lines")))
+            .line_segment(
+                [
+                    pos2(sep_x + 0.5, window_rect.top() + r as f32),
+                    pos2(sep_x + 0.5, window_rect.bottom() - r as f32),
+                ],
+                Stroke::new(1.0, theme::alpha(theme::BORDER, 210)),
             );
+
+        self.show_sheets(&ctx, window_rect);
+
+        ctx.layer_painter(egui::LayerId::new(
+            Order::Foreground,
+            Id::unique("win_border"),
+        ))
+        .rect_stroke(
+            window_rect,
+            CornerRadius::same(r),
+            Stroke::new(1.0, theme::BORDER_STRONG),
+            egui::epaint::StrokeKind::Inside,
+        );
 
         self.show_toast(&ctx);
 
-        // Анимации и таймер подключения (скрытому окну анимации не нужны)
+        // Анимации
         if !self.hidden {
-            match (self.engine.conn(), self.page) {
-                (Conn::Disconnected, _) => {}
-                (_, Page::Connect) => ctx.request_repaint_after(Duration::from_millis(33)),
-                _ => ctx.request_repaint_after(Duration::from_millis(500)),
+            let conn = self.conn();
+            if self.page == Page::Connect && conn != Conn::Disconnected {
+                ctx.request_repaint_after(Duration::from_millis(33));
             }
         }
+
+        self.maybe_shoot(&ctx);
     }
 }
 
 impl App {
-    fn title_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let bar = ui.max_rect();
-
-        // зона перетаскивания — вся шапка; кнопки добавляются позже и перехватывают клики
-        let drag = ui.interact(bar, ui.scope_id().with("title_drag"), egui::Sense::click_and_drag());
-        if drag.drag_started() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-        }
-
-        let painter = ui.painter();
-        painter.circle_filled(
-            egui::pos2(bar.left() + 20.0, bar.center().y),
-            4.0,
-            if self.engine.conn() == Conn::Connected {
-                theme::ACCENT
-            } else {
-                theme::MUTED
-            },
+    fn main_ui(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let full = ui.max_rect();
+        let top = Rect::from_min_size(full.min, vec2(full.width(), TOP_H));
+        self.top_bar(ui, ctx, top);
+        let content = Rect::from_min_max(
+            pos2(full.left() + 28.0, top.bottom() + 6.0),
+            pos2(full.right() - 28.0, full.bottom() - 22.0),
         );
-        painter.text(
-            egui::pos2(bar.left() + 34.0, bar.center().y),
-            egui::Align2::LEFT_CENTER,
-            "TunnelSplit",
-            egui::FontId::proportional(14.0),
+        let mut c = ui.new_child(
+            UiBuilder::new()
+                .max_rect(content)
+                .layout(Layout::top_down(egui::Align::Min)),
+        );
+        match self.page {
+            Page::Connect => self.page_connect(&mut c),
+            Page::Sites => self.page_sites(&mut c),
+        }
+    }
+
+    fn top_bar(&mut self, ui: &mut Ui, ctx: &egui::Context, bar: Rect) {
+        let title = match self.page {
+            Page::Connect => "Подключение",
+            Page::Sites => "Сайты",
+        };
+        ui.painter().text(
+            pos2(bar.left() + 28.0, bar.center().y),
+            Align2::LEFT_CENTER,
+            title,
+            theme::f_semi(17.0),
             theme::TEXT,
         );
 
-        let btn_w = 46.0;
-        let close_rect = egui::Rect::from_min_max(
-            egui::pos2(bar.right() - btn_w, bar.top()),
-            bar.right_bottom(),
-        );
-        let min_rect = close_rect.translate(egui::vec2(-btn_w, 0.0));
+        let bw = 34.0;
+        let bh = 30.0;
+        let gap = 6.0;
+        let right = bar.right() - 14.0;
+        let close = Rect::from_min_size(pos2(right - bw, bar.center().y - bh / 2.0), vec2(bw, bh));
+        let min = Rect::from_min_size(pos2(close.left() - gap - bw, close.top()), vec2(bw, bh));
 
-        let min = ui.interact(min_rect, ui.scope_id().with("title_min"), egui::Sense::click());
-        let close = ui.interact(close_rect, ui.scope_id().with("title_close"), egui::Sense::click());
-        let r = self.corner;
-        let painter = ui.painter();
-        if min.hovered() {
-            painter.rect_filled(min_rect, 0.0, theme::SURFACE_2);
+        let drag_rect = Rect::from_min_max(bar.min, pos2(min.left() - 8.0, bar.bottom()));
+        let drag = ui.interact(drag_rect, ui.scope_id().with("title_drag"), Sense::click_and_drag());
+        if drag.drag_started() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
-        if close.hovered() {
-            painter.rect_filled(
-                close_rect,
-                egui::CornerRadius { nw: 0, ne: r, sw: 0, se: 0 },
-                egui::Color32::from_rgb(0xC4, 0x2B, 0x1C),
-            );
+        let rmin = ui.interact(min, ui.scope_id().with("win_min"), Sense::click());
+        let rclose = ui.interact(close, ui.scope_id().with("win_close"), Sense::click());
+        let p = ui.painter();
+        if rmin.hovered() {
+            p.rect_filled(min, CornerRadius::same(8), theme::white(20));
         }
-        let c = min_rect.center();
-        painter.line_segment(
-            [c + egui::vec2(-5.0, 0.0), c + egui::vec2(5.0, 0.0)],
-            egui::Stroke::new(1.4, theme::TEXT),
+        if rclose.hovered() {
+            p.rect_filled(close, CornerRadius::same(8), Color32::from_rgb(0xC4, 0x2B, 0x1C));
+        }
+        if rmin.hovered() || rclose.hovered() {
+            ctx.set_cursor_icon(CursorIcon::PointingHand);
+        }
+        // «свернуть» — короткая черта
+        let c = min.center();
+        p.line_segment(
+            [pos2(c.x - 6.0, c.y), pos2(c.x + 6.0, c.y)],
+            Stroke::new(1.5, if rmin.hovered() { theme::TEXT } else { theme::TEXT_2 }),
         );
-        let c = close_rect.center();
-        let x = egui::Stroke::new(1.4, theme::TEXT);
-        painter.line_segment([c + egui::vec2(-5.0, -5.0), c + egui::vec2(5.0, 5.0)], x);
-        painter.line_segment([c + egui::vec2(-5.0, 5.0), c + egui::vec2(5.0, -5.0)], x);
-
-        if min.clicked() {
+        theme::paint_icon_centered(
+            p,
+            Icon::X,
+            close.center(),
+            17.0,
+            if rclose.hovered() { Color32::WHITE } else { theme::TEXT_2 },
+        );
+        if rmin.clicked() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
         }
-        if close.clicked() {
+        if rclose.clicked() {
             self.on_close_button(ctx);
+        }
+    }
+
+    fn sidebar_ui(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let rect = ui.max_rect();
+        let x0 = rect.left() + 14.0;
+        let w = rect.width() - 28.0;
+
+        // Шапка сайдбара (за неё тоже можно тянуть окно)
+        let brand = Rect::from_min_size(rect.min, vec2(rect.width(), TOP_H));
+        let drag = ui.interact(brand, ui.scope_id().with("side_drag"), Sense::click_and_drag());
+        if drag.drag_started() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        let p = ui.painter();
+        let mr = Rect::from_min_size(pos2(x0, brand.center().y - 14.0), vec2(28.0, 28.0));
+        p.rect(
+            mr,
+            CornerRadius::same(8),
+            theme::SURFACE_2,
+            Stroke::new(1.0, theme::white(22)),
+            egui::epaint::StrokeKind::Inside,
+        );
+        theme::paint_icon_centered(p, Icon::Power, mr.center(), 17.0, theme::ACCENT);
+        p.text(
+            pos2(mr.right() + 10.0, brand.center().y),
+            Align2::LEFT_CENTER,
+            "TunnelSplit",
+            theme::f_semi(15.5),
+            theme::TEXT,
+        );
+
+        let item_h = 38.0;
+        let gap = 4.0;
+        let mut y = TOP_H + 8.0;
+        let connect_rect = Rect::from_min_size(pos2(x0, y), vec2(w, item_h));
+        if nav_item(
+            ui,
+            connect_rect,
+            Icon::Power,
+            "Подключение",
+            self.page == Page::Connect,
+            None,
+        )
+        .clicked()
+        {
+            self.page = Page::Connect;
+            self.sheet = Sheet::None;
+            self.profile_menu_open = false;
+        }
+        y += item_h + gap;
+        let sites_rect = Rect::from_min_size(pos2(x0, y), vec2(w, item_h));
+        let (n_vpn, n_direct) = self.rules.counts();
+        if nav_item(
+            ui,
+            sites_rect,
+            Icon::Globe,
+            "Сайты",
+            self.page == Page::Sites,
+            (n_vpn + n_direct > 0).then_some(n_vpn + n_direct),
+        )
+        .clicked()
+        {
+            self.page = Page::Sites;
+            self.sheet = Sheet::None;
+            self.profile_menu_open = false;
+        }
+
+        // Нижняя часть: «Журнал», «Настройки», карточка состояния.
+        let footer_h = 62.0;
+        let footer = Rect::from_min_size(pos2(x0, rect.bottom() - 14.0 - footer_h), vec2(w, footer_h));
+        let set_rect = Rect::from_min_size(pos2(x0, footer.top() - 8.0 - 36.0), vec2(w, 36.0));
+        let log_rect = Rect::from_min_size(pos2(x0, set_rect.top() - 4.0 - 36.0), vec2(w, 36.0));
+        if nav_item(ui, log_rect, Icon::ListBullets, "Журнал", self.sheet == Sheet::Log, None)
+            .clicked()
+        {
+            if self.sheet == Sheet::Log {
+                self.sheet = Sheet::None;
+                self.profile_menu_open = false;
+            } else {
+                self.open_sheet(Sheet::Log);
+            }
+        }
+        if nav_item(
+            ui,
+            set_rect,
+            Icon::GearSix,
+            "Настройки",
+            self.sheet == Sheet::Settings,
+            None,
+        )
+        .clicked()
+        {
+            if self.sheet == Sheet::Settings {
+                self.sheet = Sheet::None;
+                self.profile_menu_open = false;
+            } else {
+                self.open_sheet(Sheet::Settings);
+            }
+        }
+
+        let conn = self.conn();
+        let sresp = ui.interact(footer, ui.scope_id().with("side_status"), Sense::click());
+        let ht = ctx.animate_bool_with_time(sresp.id.with("h"), sresp.hovered(), 0.10);
+        let sp = ui.painter();
+        sp.rect(
+            footer,
+            CornerRadius::same(12),
+            theme::mix(theme::SURFACE, theme::SURFACE_2, ht),
+            Stroke::new(1.0, theme::BORDER),
+            egui::epaint::StrokeKind::Inside,
+        );
+        let (st_col, st_text) = match conn {
+            Conn::Connected => (theme::ACCENT, "Подключено"),
+            Conn::Connecting => (theme::VPN, "Подключение…"),
+            Conn::Disconnecting => (theme::VPN, "Отключение…"),
+            Conn::Disconnected => (theme::MUTED, "Отключено"),
+        };
+        sp.circle_filled(pos2(footer.left() + 15.0, footer.top() + 20.0), 4.0, st_col);
+        sp.text(
+            pos2(footer.left() + 27.0, footer.top() + 20.0),
+            Align2::LEFT_CENTER,
+            st_text,
+            theme::f_med(13.5),
+            theme::TEXT,
+        );
+        let line2 = match &self.profile {
+            Some(pf) => pf
+                .endpoint
+                .rsplit_once(':')
+                .map(|(host, _)| host.to_string())
+                .unwrap_or_else(|| pf.endpoint.clone()),
+            None => "Профиль не добавлен".into(),
+        };
+        sp.text(
+            pos2(footer.left() + 12.0, footer.top() + 43.0),
+            Align2::LEFT_CENTER,
+            truncate_chars(&line2, 26),
+            theme::f_reg(12.0),
+            theme::MUTED,
+        );
+        if sresp.hovered() {
+            ctx.set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if sresp.clicked() {
+            self.page = Page::Connect;
+            self.sheet = Sheet::None;
+            self.profile_menu_open = false;
+        }
+    }
+
+    fn show_sheets(&mut self, ctx: &egui::Context, window: Rect) {
+        if self.sheet == Sheet::None {
+            return;
+        }
+        let r = self.corner;
+        let width = match self.sheet {
+            Sheet::Log => LOG_SHEET_W,
+            _ => SHEET_W,
+        };
+        let t = ctx.animate_bool_with_time(Id::unique(("sheet_anim", self.sheet_serial)), true, 0.16);
+        let slide = (1.0 - t) * 18.0;
+
+        let mut scrim_clicked = false;
+        // Затемнение живёт в Order::Middle: выше основного окна (Order::Background), но НИЖЕ
+        // шторки (Order::Foreground). Если держать оба слоя в Foreground, то после клика по
+        // затемнению egui поднимает его над шторкой (move_to_top), и при следующем открытии
+        // панель оказывается под затемнением и становится недоступной.
+        egui::Area::new(Id::unique("sheet_scrim"))
+            .order(Order::Middle)
+            .fixed_pos(window.min)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(window.size(), Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    CornerRadius::same(r),
+                    Color32::from_black_alpha((150.0 * t) as u8),
+                );
+                if resp.clicked() {
+                    scrim_clicked = true;
+                }
+            });
+
+        let pos = pos2(window.right() - width + slide, window.top());
+        let sheet = self.sheet;
+        let mut close = false;
+        let mut clear_log = false;
+        egui::Area::new(Id::unique("sheet_panel"))
+            .order(Order::Foreground)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                let (rect, _bg) = ui.allocate_exact_size(vec2(width, window.height()), Sense::click());
+                let p = ui.painter();
+                let cr = CornerRadius { nw: 0, ne: r, sw: 0, se: r };
+                p.rect_filled(rect, cr, SHEET_BG);
+                p.vline(
+                    rect.left() + 0.5,
+                    rect.y_range(),
+                    Stroke::new(1.0, theme::BORDER),
+                );
+                let mut su = ui.new_child(
+                    UiBuilder::new()
+                        .max_rect(rect)
+                        .layout(Layout::top_down(egui::Align::Min)),
+                );
+                match sheet {
+                    Sheet::Settings => {
+                        close = self.settings_content(&mut su, width, window.height());
+                    }
+                    Sheet::Log => {
+                        let (c, cl) = self.log_content(&mut su, width, window.height());
+                        close = c;
+                        clear_log = cl;
+                    }
+                    Sheet::None => {}
+                }
+            });
+        if close || scrim_clicked {
+            self.sheet = Sheet::None;
+            self.profile_menu_open = false;
+        }
+        if clear_log {
+            self.engine.clear_lines();
+        }
+    }
+
+    fn show_toast(&mut self, ctx: &egui::Context) {
+        let Some((text, at)) = &self.toast else { return };
+        let el = at.elapsed();
+        if el > Duration::from_millis(2600) {
+            self.toast = None;
+            return;
+        }
+        ctx.request_repaint_after(Duration::from_millis(120));
+        let text = text.clone();
+        let a = if el < Duration::from_millis(160) {
+            el.as_secs_f32() / 0.16
+        } else if el > Duration::from_millis(2280) {
+            ((2600.0 - el.as_millis() as f32) / 320.0).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let au = |v: f32| (v * 255.0).round().clamp(0.0, 255.0) as u8;
+        egui::Area::new(Id::unique("toast"))
+            .order(Order::Foreground)
+            .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -26.0))
+            .interactable(false)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(theme::alpha(Color32::from_rgb(0x25, 0x2B, 0x31), au(a)))
+                    .stroke(Stroke::new(1.0, theme::alpha(theme::BORDER_STRONG, au(a))))
+                    .corner_radius(CornerRadius::same(19))
+                    .inner_margin(egui::Margin::symmetric(14, 9))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            theme::icon(ui, Icon::CheckCircle, 16.0, theme::alpha(theme::ACCENT, au(a)));
+                            ui.label(theme::t_med(text, 13.5, theme::alpha(theme::TEXT, au(a))));
+                        });
+                    });
+            });
+    }
+
+    fn maybe_shoot(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.shot.clone() else { return };
+        self.shot_frames += 1;
+        ctx.request_repaint();
+        if !self.shot_fired && self.shot_frames == 16 {
+            self.shot_fired = true;
+            let p = path.clone();
+            ctx.request_screenshot(move |img| {
+                let [w, h] = img.resolution();
+                let raw = img.as_raw();
+                let _ = fs::write(format!("{p}.rgba"), raw);
+                let _ = fs::write(format!("{p}.size"), format!("{w} {h}"));
+            });
+        } else if self.shot_frames > 32 {
+            self.quitting = true;
+            self.shot = None;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
 }
 
-impl App {
-    fn show_toast(&mut self, ctx: &egui::Context) {
-        let Some((text, at)) = &self.toast else { return };
-        if at.elapsed() > Duration::from_millis(2600) {
-            self.toast = None;
-            return;
-        }
-        ctx.request_repaint_after(Duration::from_millis(200));
-        let text = text.clone();
-        egui::Area::new(egui::Id::unique("toast"))
-            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -78.0))
-            .order(egui::Order::Foreground)
-            .interactable(false)
-            .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(theme::SURFACE_2)
-                    .stroke(egui::Stroke::new(1.0, theme::BORDER))
-                    .corner_radius(egui::CornerRadius::same(20))
-                    .inner_margin(Margin::symmetric(16, 9))
-                    .show(ui, |ui| {
-                        ui.label(egui::RichText::new(text).size(14.0));
-                    });
-            });
+fn nav_item(
+    ui: &mut Ui,
+    rect: Rect,
+    icon: Icon,
+    label: &str,
+    active: bool,
+    count: Option<usize>,
+) -> egui::Response {
+    let resp = ui.interact(rect, ui.make_persistent_id(("nav", label)), Sense::click());
+    let t = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("h"), resp.hovered() && !active, 0.10);
+    let p = ui.painter();
+    let bg = if active {
+        theme::SURFACE_2
+    } else if t > 0.0 {
+        theme::white((16.0 * t) as u8)
+    } else {
+        Color32::TRANSPARENT
+    };
+    let stroke = if active {
+        Stroke::new(1.0, theme::white(16))
+    } else {
+        Stroke::NONE
+    };
+    p.rect(
+        rect,
+        CornerRadius::same(10),
+        bg,
+        stroke,
+        egui::epaint::StrokeKind::Inside,
+    );
+    let fg = if active || resp.hovered() {
+        theme::TEXT
+    } else {
+        theme::TEXT_2
+    };
+    let ir = Rect::from_center_size(pos2(rect.left() + 20.0, rect.center().y), vec2(18.0, 18.0));
+    theme::paint_icon(p, icon, ir, fg);
+    p.text(
+        pos2(rect.left() + 39.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        theme::f_med(14.0),
+        fg,
+    );
+    if let Some(n) = count {
+        p.text(
+            pos2(rect.right() - 12.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            n.to_string(),
+            theme::f_reg(12.5),
+            theme::MUTED,
+        );
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    resp
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+        out.push('…');
+        out
     }
 }
 
@@ -762,9 +1280,9 @@ fn pick_conf_file() -> Option<PathBuf> {
 
 fn main() {
     let diag = std::env::var_os("TUNNELSPLIT_DIAG").is_some();
+    let demo = std::env::var_os("TUNNELSPLIT_DEMO").is_some();
     // Один экземпляр: если программа уже работает (например, в трее), показываем её окно.
-    // Проверка идёт до запроса UAC — иначе повторный запуск зря спрашивал бы права.
-    let mut _instance = if diag {
+    let mut _instance = if diag || demo {
         None
     } else {
         match winshell::acquire() {
@@ -773,8 +1291,8 @@ fn main() {
         }
     };
     let start_hidden = std::env::args().any(|a| a == tunnelsplit::autostart::TRAY_ARG);
-    let admin = routes::is_admin();
-    if !admin && !diag && std::env::var_os("TUNNELSPLIT_NO_ELEVATE").is_none() {
+    let admin = if demo { true } else { routes::is_admin() };
+    if !admin && !diag && !demo && std::env::var_os("TUNNELSPLIT_NO_ELEVATE").is_none() {
         // Мьютекс отпускаем до запуска повышенной копии: иначе она увидит «уже запущен»
         // и молча выйдет, а этот процесс завершится после возврата из relaunch_elevated.
         let _ = _instance.take();
@@ -788,7 +1306,14 @@ fn main() {
         };
     }
 
-    let paths = match AppPaths::resolve(std::env::var_os("TUNNELSPLIT_HOME").map(PathBuf::from)) {
+    let home_override = std::env::var_os("TUNNELSPLIT_HOME").map(PathBuf::from).or_else(|| {
+        if demo {
+            Some(std::env::temp_dir().join("tunnelsplit-demo"))
+        } else {
+            None
+        }
+    });
+    let paths = match AppPaths::resolve(home_override) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("{e:#}");
@@ -810,7 +1335,7 @@ fn main() {
 
     // TUNNELSPLIT_OPAQUE=1 — запасной вариант без прозрачности (если на видеокарте артефакты)
     let transparent = std::env::var_os("TUNNELSPLIT_OPAQUE").is_none();
-    let corner: u8 = if transparent { 14 } else { 0 };
+    let corner: u8 = if transparent { theme::WIN_RADIUS } else { 0 };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(winshell::WINDOW_TITLE)
@@ -844,3 +1369,4 @@ fn main() {
         );
     }
 }
+

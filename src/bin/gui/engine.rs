@@ -140,6 +140,17 @@ impl Engine {
         lock(&self.sink.lines).clear();
     }
 
+    /// Строка журнала с заданным временем (демо-режим и скриншоты, без записи в файл).
+    pub fn push_demo_line(&self, time: &str, level: Level, text: impl Into<String>) {
+        let mut lines = lock(&self.sink.lines);
+        lines.push(LogLine {
+            time: time.to_string(),
+            level,
+            text: text.into(),
+        });
+        self.ctx.request_repaint();
+    }
+
     pub fn log_file(&self) -> PathBuf {
         self.sink.file.clone()
     }
@@ -220,22 +231,40 @@ impl Engine {
         thread::spawn(move || {
             let log_sink = sink.clone();
             let logger = Logger(Arc::new(move |level, text| log_sink.push(level, text)));
-            let ctl = Control {
-                stop: stop.clone(),
-                live,
-                stats,
-                log: logger,
-                on_state,
-            };
-            let opts = RunOptions {
-                restore_services: restore,
-                ..RunOptions::default()
-            };
-            if let Err(e) = app::connect_from_paths(&paths, opts, ctl) {
+            // Сразу после входа в Windows сеть может быть ещё не готова — пробуем повторно.
+            const ATTEMPTS: u32 = 12;
+            for attempt in 1..=ATTEMPTS {
+                let ctl = Control {
+                    stop: stop.clone(),
+                    live: live.clone(),
+                    stats: stats.clone(),
+                    log: logger.clone(),
+                    on_state: on_state.clone(),
+                };
+                let opts = RunOptions {
+                    restore_services: restore,
+                    ..RunOptions::default()
+                };
+                let Err(e) = app::connect_from_paths(&paths, opts, ctl) else {
+                    break;
+                };
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
                 let msg = format!("{e:#}");
-                sink.push(Level::Error, msg.clone());
-                if !stop.load(Ordering::SeqCst) {
+                sink.push(Level::Error, format!("Попытка {attempt} из {ATTEMPTS}: {msg}"));
+                if attempt == ATTEMPTS {
                     *lock(&last_error) = Some(msg);
+                    break;
+                }
+                for _ in 0..25 {
+                    if stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(200));
+                }
+                if stop.load(Ordering::SeqCst) {
+                    break;
                 }
             }
             *lock(&connected_at) = None;

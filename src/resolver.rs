@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::{IpAddr, ToSocketAddrs};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -32,6 +32,7 @@ const DEFAULT_TTL_SECS: u64 = 1800;
 const IP_RETENTION_SECS: u64 = 12 * 3600;
 const QUERY_TIMEOUT: Duration = Duration::from_millis(1200);
 const QUERY_WORKERS: usize = 16;
+const DOMAIN_WORKERS: usize = 24;
 const SERVERS_TTL: Duration = Duration::from_secs(60);
 const PUBLIC_DNS: [&str; 2] = ["1.1.1.1", "8.8.8.8"];
 /// Типовые поддомены, которые проверяем у каждого домена из правил.
@@ -165,6 +166,68 @@ impl Resolver {
                 Err(err)
             }
         }
+    }
+
+    /// Опрашивает DNS для всех доменов параллельно, затем выполняет `f`: внутри неё
+    /// `resolve(.., true)` берёт уже готовые ответы. После `stop` новые домены не берутся.
+    pub fn with_prefetched<T>(
+        &mut self,
+        domains: Vec<String>,
+        stop: &AtomicBool,
+        log: &(dyn Fn(String) + Sync),
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let total = domains.len();
+        let done = AtomicUsize::new(0);
+        let answers: BTreeMap<_, _> = parallel_map(domains, DOMAIN_WORKERS, |d| {
+            if stop.load(Ordering::SeqCst) {
+                return (d.clone(), Err("отменено".to_string()));
+            }
+            let answer = MultiLookup::default().lookup(d);
+            let n = done.fetch_add(1, Ordering::SeqCst) + 1;
+            if n % 10 == 0 || n == total {
+                log(format!("DNS: проверено доменов {n} из {total}"));
+            }
+            (d.clone(), answer)
+        })
+        .into_iter()
+        .collect();
+        let original = std::mem::replace(
+            &mut self.lookup,
+            Box::new(move |d| {
+                answers
+                    .get(d)
+                    .cloned()
+                    .unwrap_or_else(|| Err("нет ответа DNS".to_string()))
+            }),
+        );
+        let out = f(self);
+        self.lookup = original;
+        out
+    }
+
+    /// Новый резолвер с тем же файлом кэша (для фонового обновления).
+    pub fn reopen(&self) -> Self {
+        Self::new(self.path.clone())
+    }
+
+    /// Выполняет `f`, считая любые сохранённые адреса годными; DNS опрашивается
+    /// (параллельно) только для доменов, которых в кэше ещё нет.
+    pub fn with_cached<T>(
+        &mut self,
+        domains: Vec<String>,
+        stop: &AtomicBool,
+        log: &(dyn Fn(String) + Sync),
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let missing: Vec<String> = domains
+            .into_iter()
+            .filter(|d| self.cache.entries.get(d).map_or(true, |e| e.ips.is_empty()))
+            .collect();
+        let ttl = std::mem::replace(&mut self.ttl, Duration::from_secs(u64::MAX));
+        let out = self.with_prefetched(missing, stop, log, f);
+        self.ttl = ttl;
+        out
     }
 
     pub fn save(&mut self) -> Result<()> {

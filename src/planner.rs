@@ -81,6 +81,46 @@ impl Plan {
     }
 }
 
+/// Свежий план с параллельным опросом DNS (для подключения и фонового обновления).
+pub fn build_plan_fresh(
+    profile: &Profile,
+    rules: &RulesFile,
+    resolver: &mut Resolver,
+    mode_override: Option<SplitMode>,
+    stop: &std::sync::atomic::AtomicBool,
+    log: &(dyn Fn(String) + Sync),
+) -> Result<Plan> {
+    resolver.with_prefetched(rule_domains(rules)?, stop, log, |resolver| {
+        build_plan(profile, rules, resolver, true, mode_override)
+    })
+}
+
+fn rule_domains(rules: &RulesFile) -> Result<Vec<String>> {
+    let mut domains = Vec::new();
+    for r in &rules.rule {
+        if let Pattern::Domain(d) = parse_pattern(&r.pattern)? {
+            domains.push(d);
+        }
+    }
+    domains.sort();
+    domains.dedup();
+    Ok(domains)
+}
+
+/// Быстрый план по сохранённым адресам.
+pub fn build_plan_cached(
+    profile: &Profile,
+    rules: &RulesFile,
+    resolver: &mut Resolver,
+    mode_override: Option<SplitMode>,
+    stop: &std::sync::atomic::AtomicBool,
+    log: &(dyn Fn(String) + Sync),
+) -> Result<Plan> {
+    resolver.with_cached(rule_domains(rules)?, stop, log, |resolver| {
+        build_plan(profile, rules, resolver, false, mode_override)
+    })
+}
+
 pub fn build_plan(
     profile: &Profile,
     rules: &RulesFile,

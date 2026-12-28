@@ -61,6 +61,8 @@ fn netsh_message(out: &std::process::Output) -> String {
     text.trim().to_string()
 }
 
+// На Windows add_route/delete_route идут через API (см. ниже), а `family` остаётся для тестов.
+#[allow(dead_code)]
 fn family(net: &IpNet) -> &'static str {
     match net {
         IpNet::V4(_) => "ipv4",
@@ -70,6 +72,69 @@ fn family(net: &IpNet) -> &'static str {
 
 /// Добавляет маршрут `net` через интерфейс `iface` (метрика 5, active store).
 /// IPv4: next hop 0.0.0.0. IPv6: без next hop — маршрут «на канале» через адаптер.
+#[cfg(windows)]
+fn forward_row(
+    iface: &str,
+    net: &IpNet,
+) -> Result<windows_sys::Win32::NetworkManagement::IpHelper::MIB_IPFORWARD_ROW2> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::*;
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+
+    let alias: Vec<u16> = iface.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: структуры инициализируются системной функцией, строка оканчивается нулём.
+    unsafe {
+        let mut row: MIB_IPFORWARD_ROW2 = std::mem::zeroed();
+        InitializeIpForwardEntry(&mut row);
+        let code = ConvertInterfaceAliasToLuid(alias.as_ptr(), &mut row.InterfaceLuid);
+        if code != 0 {
+            bail!("адаптер «{iface}» не найден (код {code})");
+        }
+        match net {
+            IpNet::V4(n) => {
+                row.DestinationPrefix.Prefix.Ipv4.sin_family = AF_INET;
+                row.DestinationPrefix.Prefix.Ipv4.sin_addr.S_un.S_addr =
+                    u32::from_ne_bytes(n.network().octets());
+                row.NextHop.Ipv4.sin_family = AF_INET;
+            }
+            IpNet::V6(n) => {
+                row.DestinationPrefix.Prefix.Ipv6.sin6_family = AF_INET6;
+                row.DestinationPrefix.Prefix.Ipv6.sin6_addr.u.Byte = n.network().octets();
+                row.NextHop.Ipv6.sin6_family = AF_INET6;
+            }
+        }
+        row.DestinationPrefix.PrefixLength = net.prefix_len();
+        row.Metric = ROUTE_METRIC.parse().unwrap_or(5);
+        Ok(row)
+    }
+}
+
+/// Добавляет маршрут напрямую через API Windows: без запуска `netsh` на каждый адрес.
+#[cfg(windows)]
+pub fn add_route(iface: &str, net: &IpNet) -> Result<()> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::CreateIpForwardEntry2;
+    let row = forward_row(iface, net)?;
+    // SAFETY: row полностью заполнена.
+    let code = unsafe { CreateIpForwardEntry2(&row) };
+    // 5010 — такой маршрут уже есть.
+    if code != 0 && code != 5010 {
+        bail!("не удалось добавить маршрут {net} через «{iface}»: код {code}");
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn delete_route(iface: &str, net: &IpNet) -> Result<()> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::DeleteIpForwardEntry2;
+    let row = forward_row(iface, net)?;
+    // SAFETY: row полностью заполнена.
+    let code = unsafe { DeleteIpForwardEntry2(&row) };
+    if code != 0 {
+        bail!("не удалось удалить маршрут {net} через «{iface}»: код {code}");
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
 pub fn add_route(iface: &str, net: &IpNet) -> Result<()> {
     let mut args: Vec<String> = vec![
         "interface".into(),
@@ -94,6 +159,7 @@ pub fn add_route(iface: &str, net: &IpNet) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(windows))]
 pub fn delete_route(iface: &str, net: &IpNet) -> Result<()> {
     let out = quiet("netsh")
         .args([

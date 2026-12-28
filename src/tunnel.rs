@@ -130,7 +130,7 @@ impl Default for RunOptions {
     fn default() -> Self {
         Self {
             verbose: false,
-            refresh_secs: 120,
+            refresh_secs: 900,
             stop_existing: true,
             restore_services: true,
             exit_after_secs: None,
@@ -152,10 +152,10 @@ fn replan(
     profile: &Profile,
     live: &LiveConfig,
     resolver: &mut Resolver,
-    force_dns: bool,
+    stop: &AtomicBool,
 ) -> Result<Plan> {
     let (rules, mode) = live.snapshot();
-    planner::build_plan(profile, &rules, resolver, force_dns, mode)
+    planner::build_plan_cached(profile, &rules, resolver, mode, stop, &|_| {})
 }
 
 /// CLI-обёртка: Ctrl+C выставляет стоп-флаг, лог идёт в stdout.
@@ -570,12 +570,11 @@ mod imp {
         let bind = SocketAddr::new(bind_ip, profile.interface.listen_port.unwrap_or(0));
         let socket =
             UdpSocket::bind(bind).with_context(|| format!("не удалось занять UDP-порт {bind}"))?;
-        socket
-            .connect(peer.endpoint)
-            .with_context(|| format!("не удалось подключить UDP-сокет к {}", peer.endpoint))?;
+        // Без connect(): Windows выбирает маршрут при каждой отправке (send_to), а не один раз
+        // на старте — так смена маршрутов и интерфейсов подхватывается без перезапуска.
         socket.set_read_timeout(Some(Duration::from_millis(100)))?;
         let socket = Arc::new(socket);
-        let peer_ip = peer.endpoint.ip();
+        let endpoint = peer.endpoint;
 
         let mut buf = vec![0u8; BUF_SIZE];
         {
@@ -583,7 +582,7 @@ mod imp {
             match t.format_handshake_initiation(&mut buf, true) {
                 TunnResult::WriteToNetwork(bytes) => {
                     socket
-                        .send(bytes)
+                        .send_to(bytes, endpoint)
                         .context("не удалось отправить handshake")?;
                 }
                 TunnResult::Err(e) => bail!("ошибка старта handshake: {e:?}"),
@@ -596,7 +595,20 @@ mod imp {
         let initial_routes = initial_plan.tunnel_routes();
         if !initial_routes.is_empty() {
             let started = Instant::now();
-            let res = routes::add_many(&iface_name, &initial_routes);
+            // Порциями: чтобы «Отменить» срабатывало и было видно продвижение.
+            let mut res = routes::BatchResult::default();
+            for chunk in initial_routes.chunks(64) {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                let part = routes::add_many(&iface_name, chunk);
+                res.ok.extend(part.ok);
+                res.failed.extend(part.failed);
+                let n = res.ok.len() + res.failed.len();
+                if n % 640 == 0 {
+                    log.info(format!("Маршруты: {n} из {}", initial_routes.len()));
+                }
+            }
             current_routes = res.ok;
             if !res.failed.is_empty() {
                 for (net, err) in res.failed.iter().take(3) {
@@ -618,7 +630,7 @@ mod imp {
                     ));
                 }
             }
-            if current_routes.is_empty() {
+            if current_routes.is_empty() && !stop.load(Ordering::SeqCst) {
                 let _ = session.shutdown();
                 bail!("ни один маршрут не добавился — туннель остановлен");
             }
@@ -657,7 +669,7 @@ mod imp {
                     let mut t = lock(&tunn);
                     match t.encapsulate(packet.bytes(), &mut out) {
                         TunnResult::WriteToNetwork(bytes) => {
-                            if socket.send(bytes).is_ok() {
+                            if socket.send_to(bytes, endpoint).is_ok() {
                                 stats
                                     .tx_bytes
                                     .fetch_add(packet.bytes().len() as u64, Ordering::Relaxed);
@@ -689,17 +701,22 @@ mod imp {
                 let mut inbuf = vec![0u8; BUF_SIZE];
                 let mut out = vec![0u8; BUF_SIZE];
                 while running.load(Ordering::Relaxed) {
-                    match socket.recv(&mut inbuf) {
-                        Ok(n) if n > 0 => handle_datagram(
-                            &tunn,
-                            &session,
-                            &socket,
-                            peer_ip,
-                            &inbuf[..n],
-                            &mut out,
-                            &stats,
-                            verbose,
-                        ),
+                    match socket.recv_from(&mut inbuf) {
+                        Ok((n, from)) if n > 0 => {
+                            // Чужие датаграммы на наш порт игнорируем: отвечать может только сервер.
+                            if from == endpoint {
+                                handle_datagram(
+                                    &tunn,
+                                    &session,
+                                    &socket,
+                                    endpoint,
+                                    &inbuf[..n],
+                                    &mut out,
+                                    &stats,
+                                    verbose,
+                                );
+                            }
+                        }
                         Ok(_) => {}
                         Err(e)
                             if matches!(
@@ -710,7 +727,7 @@ mod imp {
                             let mut t = lock(&tunn);
                             match t.update_timers(&mut out) {
                                 TunnResult::WriteToNetwork(bytes) => {
-                                    let _ = socket.send(bytes);
+                                    let _ = socket.send_to(bytes, endpoint);
                                 }
                                 TunnResult::WriteToTunnelV4(bytes, _)
                                 | TunnResult::WriteToTunnelV6(bytes, _) => {
@@ -738,11 +755,13 @@ mod imp {
 
         // ── главный цикл воркера ──
         let refresh_every = Duration::from_secs(opts.refresh_secs.max(30));
+        // Первое обновление сразу: подключались по сохранённым адресам.
         let mut next_refresh = if opts.refresh_secs == 0 {
             None
         } else {
-            Some(Instant::now() + refresh_every)
+            Some(Instant::now() + Duration::from_secs(3))
         };
+        let mut pending: Option<std::sync::mpsc::Receiver<(Result<Plan>, Resolver)>> = None;
         let started = Instant::now();
         let exit_after = opts.exit_after_secs.map(Duration::from_secs);
         let mut handshake_done = false;
@@ -782,12 +801,43 @@ mod imp {
 
             // Пользователь поменял список сайтов — применяем сразу.
             let user_changed = live.take_dirty();
-            let periodic = next_refresh.map(|at| Instant::now() >= at).unwrap_or(false);
-            if user_changed || periodic {
-                if periodic {
-                    next_refresh = Some(Instant::now() + refresh_every);
+            if user_changed {
+                // Начатое обновление считалось по старому списку — запустим заново.
+                if pending.take().is_some() {
+                    next_refresh = Some(Instant::now());
                 }
-                match replan(profile, &live, &mut resolver, periodic) {
+            } else if pending.is_none() && next_refresh.map_or(false, |at| Instant::now() >= at) {
+                next_refresh = Some(Instant::now() + refresh_every);
+                let (tx, rx) = std::sync::mpsc::channel();
+                pending = Some(rx);
+                let (profile, live, stop) = (profile.clone(), live.clone(), stop.clone());
+                let mut fresh = resolver.reopen();
+                thread::spawn(move || {
+                    let (rules, mode) = live.snapshot();
+                    let plan = planner::build_plan_fresh(
+                        &profile, &rules, &mut fresh, mode, &stop, &|_| {},
+                    );
+                    if !stop.load(Ordering::SeqCst) {
+                        let _ = fresh.save();
+                        let _ = tx.send((plan, fresh));
+                    }
+                });
+            }
+
+            let ready = if user_changed {
+                Some(replan(profile, &live, &mut resolver, &stop))
+            } else if let Some((plan, fresh)) = pending.as_ref().and_then(|rx| rx.try_recv().ok()) {
+                pending = None;
+                resolver = fresh;
+                Some(plan)
+            } else {
+                None
+            };
+
+            if let Some(result) = ready {
+                match result {
+                    // Отмена во время опроса DNS: неполный план не применяем.
+                    _ if stop.load(Ordering::SeqCst) => break,
                     Ok(new_plan) => {
                         let rep = routes::sync_routes(
                             &iface_name,
@@ -863,16 +913,17 @@ mod imp {
         tunn: &Arc<Mutex<Tunn>>,
         session: &Arc<wintun::Session>,
         socket: &Arc<UdpSocket>,
-        peer_ip: IpAddr,
+        endpoint: SocketAddr,
         datagram: &[u8],
         out: &mut [u8],
         stats: &Arc<Stats>,
         verbose: bool,
     ) {
+        let peer_ip = endpoint.ip();
         let mut t = lock(tunn);
         match t.decapsulate(Some(peer_ip), datagram, out) {
             TunnResult::WriteToNetwork(bytes) => {
-                let _ = socket.send(bytes);
+                let _ = socket.send_to(bytes, endpoint);
             }
             TunnResult::WriteToTunnelV4(bytes, _) | TunnResult::WriteToTunnelV6(bytes, _) => {
                 if send_to_tun(session, bytes) {
@@ -891,7 +942,7 @@ mod imp {
         loop {
             match t.decapsulate(None, &[], out) {
                 TunnResult::WriteToNetwork(bytes) => {
-                    let _ = socket.send(bytes);
+                    let _ = socket.send_to(bytes, endpoint);
                 }
                 TunnResult::WriteToTunnelV4(bytes, _) | TunnResult::WriteToTunnelV6(bytes, _) => {
                     if send_to_tun(session, bytes) {
@@ -955,7 +1006,7 @@ mod imp {
             stats.rx_bytes.fetch_add(3_100 + tick * 7, Ordering::Relaxed);
             stats.tx_bytes.fetch_add(480 + tick * 3, Ordering::Relaxed);
             if live.take_dirty() {
-                match replan(profile, &live, &mut resolver, false) {
+                match replan(profile, &live, &mut resolver, &stop) {
                     Ok(plan) => log.info(format!(
                         "[демо] Список сайтов применён: маршрутов {}",
                         plan.route_count()

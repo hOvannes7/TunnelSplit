@@ -3888,7 +3888,7 @@ dependencies = [
 
 [[package]]
 name = "tunnelsplit"
-version = "0.0.1"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "base64",

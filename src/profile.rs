@@ -8,11 +8,13 @@ use ipnet::{Ipv4Net, Ipv6Net};
 
 /// Разобранный WireGuard-профиль. Ключи намеренно не реализуют Debug,
 /// чтобы случайно не утечь ими в логи.
+#[derive(Clone)]
 pub struct Profile {
     pub interface: Interface,
     pub peer: Peer,
 }
 
+#[derive(Clone)]
 pub struct Interface {
     pub private_key: [u8; 32],
     pub addresses: Vec<Ipv4Net>,
@@ -23,6 +25,7 @@ pub struct Interface {
     pub mtu: Option<u16>,
 }
 
+#[derive(Clone)]
 pub struct Peer {
     pub public_key: [u8; 32],
     pub preshared_key: Option<[u8; 32]>,
