@@ -1,6 +1,6 @@
 [package]
 name = "tunnelsplit"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 autobins = false
 description = "Split-tunnel WireGuard client for Windows with per-site routing rules"

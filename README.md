@@ -6,7 +6,7 @@
 
 ![platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6)
 ![rust](https://img.shields.io/badge/Rust-1.100%2B-orange)
-![version](https://img.shields.io/badge/version-1.0.0-brightgreen)
+![version](https://img.shields.io/badge/version-1.0.1-brightgreen)
 ![license](https://img.shields.io/badge/license-MIT-green)
 
 <p>
@@ -91,7 +91,7 @@ TunnelSplit использует WireGuard для создания сетево�
 
 ## Начало работы
 
-1. Скачайте актуальную сборку из раздела [**Releases**](https://github.com/hOvannes7/TunnelSplit/releases) (`TunnelSplit-v1.0.0-win64.zip`) и распакуйте в отдельную папку.
+1. Скачайте актуальную сборку из раздела [**Releases**](https://github.com/hOvannes7/TunnelSplit/releases) (`TunnelSplit-v1.0.1-win64.zip`) и распакуйте в отдельную папку.
 2. Запустите **`TunnelSplit.exe`** и подтвердите запрос UAC.
 3. На экране **«Подключение»** перетащите `.conf` в окно или нажмите **«Выбрать файл…»** (позже профиль можно выбрать из списка сохранённых в панели «Настройки» или загрузить новый файл).
 4. Откройте экран **«Сайты»** и добавьте правила маршрутизации: в поле списка «Через туннель» или «Напрямую» введите домен, IP-адрес или подсеть и нажмите Enter (или «+»). Там же выбирается режим для всего остального трафика.

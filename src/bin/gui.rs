@@ -651,6 +651,13 @@ impl eframe::App for App {
         self.poll_plan(&ctx);
         self.poll_pick(&ctx);
         self.handle_tray_commands(&ctx);
+        // eframe (glow) после первого отрисованного кадра принудительно показывает окно
+        // (post_rendering → window.set_visible(true)) и игнорирует with_visible(false).
+        // Если запуск был «в трей» (--tray) или окно спрятано, возвращаем его обратно:
+        // команда Visible(false) применяется в этом же кадре уже после принудительного показа.
+        if self.hidden {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
         demo::tick(self, &ctx);
 
         // На маленьких экранах (или при большом масштабе) окно 1280×720 не влезет — уменьшаем, сохраняя 16:9.
